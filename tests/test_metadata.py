@@ -102,6 +102,26 @@ def test_joint_groups_reject_incompatible_timestamps(
 
 
 @pytest.mark.parametrize("with_ids", [False, True])
+def test_late_timestamp_mismatch_fails_before_any_model_batch(with_ids: bool) -> None:
+    """Validate every group before a large call can flush an earlier valid batch."""
+    model = Probe()
+    history = torch.ones(1028, 4)
+    stamps = torch.arange(6).expand(len(history), -1).clone() * DAY
+    stamps[-1, -1] += DAY
+    with pytest.raises(ValueError, match="jointly forecast series must have matching timestamps"):
+        forecast(
+            model,
+            history,
+            2,
+            {**TTA, "chunk_joint": 2, "calendar_covariates": False},
+            timestamps=stamps,
+            freq="D",
+            series_ids=[f"series{i:04d}" for i in range(len(history))] if with_ids else None,
+        )
+    assert not model.batches
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
 def test_joint_groups_accept_aligned_ragged_timestamps(with_ids: bool) -> None:
     """Leading padding is allowed when timestamps agree wherever histories overlap."""
     model = Probe()

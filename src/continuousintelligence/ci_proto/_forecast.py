@@ -634,11 +634,10 @@ def _cohort_cases(
         groups = chunk_groups([int(stamps_np[i, length - 1]) for i in order], chunk)
     else:
         groups = [[i] for i in range(count)]
-    calendar_cache: dict[bytes, Tensor] = {}
+    # Validate every group before yielding cases that can trigger a model batch.
     for members in groups:
         indices = [order[position] for position in members]
         longest = min(indices, key=lambda i: starts[i])
-        start = starts[longest]
         if len(indices) > 1 and any(
             not torch.equal(stamps[i, starts[i] :], stamps[longest, starts[i] :]) for i in indices
         ):
@@ -646,6 +645,11 @@ def _cohort_cases(
                 "jointly forecast series must have matching timestamps over their shared "
                 "history and horizon; reindex gaps with NaNs"
             )
+    calendar_cache: dict[bytes, Tensor] = {}
+    for members in groups:
+        indices = [order[position] for position in members]
+        longest = min(indices, key=lambda i: starts[i])
+        start = starts[longest]
         targets = history[indices, start:]
         own_past = None if past is None else past[longest, :, start:]
         own_future = None if future is None else future[longest, :, start:]
