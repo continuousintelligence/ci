@@ -272,6 +272,8 @@ Without dates, all series in a call are assumed to share a common time grid and
 forecast cutoff: matching positions represent the same time, and each forecast starts
 after the last history position. For series with different cutoffs, supply per-series
 `timestamps`. The model then only shares information between series with the same cutoff.
+Series forecast jointly must have matching timestamps over their overlapping history
+and forecast horizon; reindex gaps with `NaN` values before forecasting.
 
 If dates are omitted for series with different time grids or cutoffs, cross-series
 interaction can introduce temporal leakage. To disable this information sharing, see
@@ -481,7 +483,7 @@ calibration run automatically without changing model weights.
 | `bfloat16` | Enables reduced-precision inference; `false` uses float32. |
 | `static_groups` | Maximum number of static grouping columns used to build summaries of other series. |
 | `joint_neighbours` | Joint group size, including the target, for neighbour inference. |
-| `chunk_joint` | Maximum series per joint chunk when no covariates or static features are supplied. |
+| `chunk_joint` | Maximum series per joint chunk when covariates are absent or shared across series, and no static features are supplied. |
 
 Set a cross-series setting to `0` to disable that policy. These policies apply with or
 without `series_ids`; timestamps restrict sharing to series with the same forecast cutoff.

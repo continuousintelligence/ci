@@ -88,6 +88,8 @@ class Forecaster:
         ``[time + horizon]`` or per-series ``[variables, time + horizon]``. Supply
         ``freq`` to generate ci-proto's calendar features. Without timestamps,
         calendar features are omitted. Leading padding uses int64's minimum value.
+        Series forecast jointly must have matching timestamps over their shared
+        history and forecast horizon; reindex gaps with NaNs before forecasting.
 
         Cross-series inference follows the loaded TTA settings and only combines
         series with the same forecast origin when timestamps are supplied. Without
@@ -154,6 +156,9 @@ class Forecaster:
             freq,
             series_ids,
             static_features,
+            shared_covariates=all(
+                value is None or value.ndim == 2 for value in (past_covariates, future_covariates)
+            ),
             calendar_stamps=calendar_stamps,
         )
         return restore(_run_cases(model, cases, count, horizon, tta))
@@ -564,6 +569,7 @@ def _cohort_cases(
     series_ids: Sequence[str] | None,
     static_features: Mapping[str, Sequence[object]] | None,
     *,
+    shared_covariates: bool,
     calendar_stamps: Tensor | None = None,
 ) -> Iterable[_Case]:
     count, length = history.shape
@@ -601,8 +607,7 @@ def _cohort_cases(
         else sorted(range(count), key=lambda i: series_ids[i])
     )
     stamps_np = stamps.numpy()
-    bare = not statics and past is None and future is None
-    chunk = int(tta["chunk_joint"]) if bare else 0
+    chunk = int(tta["chunk_joint"]) if not statics and shared_covariates else 0
     static_rows = None
     neighbours = None
     if count > 1 and (
@@ -634,6 +639,13 @@ def _cohort_cases(
         indices = [order[position] for position in members]
         longest = min(indices, key=lambda i: starts[i])
         start = starts[longest]
+        if len(indices) > 1 and any(
+            not torch.equal(stamps[i, starts[i] :], stamps[longest, starts[i] :]) for i in indices
+        ):
+            raise ValueError(
+                "jointly forecast series must have matching timestamps over their shared "
+                "history and horizon; reindex gaps with NaNs"
+            )
         targets = history[indices, start:]
         own_past = None if past is None else past[longest, :, start:]
         own_future = None if future is None else future[longest, :, start:]

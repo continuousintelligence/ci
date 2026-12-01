@@ -5,8 +5,123 @@ import torch
 from test_forecast import TTA, Probe, forecast
 
 from continuousintelligence import load_model
+from continuousintelligence.ci_proto._forecast import _predict
 
 DAY = 86_400 * 10**9
+
+
+@pytest.mark.parametrize("kind", ["past", "future", "both"])
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_shared_covariates_match_one_joint_forecast(
+    release_files, kind: str, with_ids: bool
+) -> None:
+    """Shared covariates keep all targets together, including histories too short for neighbours."""
+    model = load_model(
+        *release_files, device="cpu", tta_overrides={"chunk_joint": 100, "joint_neighbours": 8}
+    )
+    generator = torch.Generator().manual_seed(31)
+    history = torch.randn(3, 6, generator=generator)
+    past = torch.randn(1, 6, generator=generator)
+    known = torch.randn(1, 9, generator=generator)
+    arguments = {}
+    parts = [history]
+    future = history.new_empty(0, 3)
+    if kind in ("future", "both"):
+        arguments["future_covariates"] = known
+        parts.append(known[:, :6])
+        future = known[:, 6:]
+    if kind in ("past", "both"):
+        arguments["past_covariates"] = past
+        parts.append(past)
+    seen = []
+    handle = model._model.register_forward_pre_hook(lambda _model, args: seen.append(args[0]))
+    try:
+        actual = model.forecast(
+            history, 3, series_ids=list("abc") if with_ids else None, **arguments
+        )
+    finally:
+        handle.remove()
+    expected = _predict(
+        model._model, torch.cat(parts)[None], future[None], len(history), 3, model._tta
+    )[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(seen) == 1
+    channels = sum(len(part) for part in parts)
+    assert seen[0]["x"].shape[0] == channels * 2  # Original and sign-flipped joint groups.
+    assert seen[0]["group_vector"].tolist() == [0] * channels + [1] * channels
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_shared_covariates_respect_disabled_cross_series_inference(release_files, with_ids: bool):
+    """Disabling all three policies still produces separate forecasts with shared covariates."""
+    model = load_model(
+        *release_files,
+        device="cpu",
+        tta_overrides={"chunk_joint": 0, "joint_neighbours": 0, "static_groups": 0},
+    )
+    generator = torch.Generator().manual_seed(31)
+    history = torch.randn(3, 6, generator=generator)
+    past = torch.randn(1, 6, generator=generator)
+    known = torch.randn(1, 9, generator=generator)
+    arguments = {"past_covariates": past, "future_covariates": known}
+    actual = model.forecast(history, 3, series_ids=list("abc") if with_ids else None, **arguments)
+    expected = torch.cat([model.forecast(row[None], 3, **arguments) for row in history])
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("kind", ["gaps", "different_frequency", "different_horizon"])
+@pytest.mark.parametrize("shared_covariates", [False, True])
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_joint_groups_reject_incompatible_timestamps(
+    kind: str, shared_covariates: bool, with_ids: bool
+) -> None:
+    """A shared cutoff cannot hide mismatched history or horizon dates, including ragged rows."""
+    model = Probe()
+    history = torch.ones(3, 4)
+    history[2, :2] = torch.nan
+    stamps = torch.arange(6).expand(3, -1).clone() * DAY
+    stamps[2, :2] = torch.iinfo(torch.int64).min
+    if kind == "gaps":
+        stamps[1, :4] = torch.tensor([-20, -10, 1, 3]) * DAY
+    elif kind == "different_frequency":
+        stamps[1] = torch.tensor([-18, -11, -4, 3, 10, 17]) * DAY
+    else:
+        stamps[1, -1] += DAY
+    with pytest.raises(ValueError, match="jointly forecast series must have matching timestamps"):
+        forecast(
+            model,
+            history,
+            2,
+            {**TTA, "chunk_joint": 100},
+            past_covariates=torch.ones(1, 4) if shared_covariates else None,
+            timestamps=stamps,
+            freq="D",
+            series_ids=list("abc") if with_ids else None,
+        )
+    assert not model.batches
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_joint_groups_accept_aligned_ragged_timestamps(with_ids: bool) -> None:
+    """Leading padding is allowed when timestamps agree wherever histories overlap."""
+    model = Probe()
+    history = torch.tensor([[1.0, 2.0, 3.0, 4.0], [torch.nan, torch.nan, 5.0, 6.0]])
+    stamps = torch.arange(6).expand(2, -1).clone() * DAY
+    stamps[1, :2] = torch.iinfo(torch.int64).min
+    actual = forecast(
+        model,
+        history,
+        2,
+        {**TTA, "chunk_joint": 100, "postprocess": False},
+        past_covariates=torch.ones(1, 4),
+        timestamps=stamps,
+        freq="D",
+        series_ids=list("ab") if with_ids else None,
+    )
+    assert actual.isfinite().all()
+    (batch,) = model.batches
+    assert batch["group_vector"].unique().tolist() == [0]
+    torch.testing.assert_close(batch["x"][:2, :4], history, equal_nan=True)
 
 
 @pytest.mark.parametrize("policy", ["independent", "chunks", "neighbours", "static"])
