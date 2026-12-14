@@ -12,7 +12,8 @@
 
 - **2M+ context window.** Process 64× the history of any other time-series foundation
   model.
-- **Frontier accuracy.** Leading forecasting performance on fev-bench.
+- **Frontier accuracy.** The #1 foundation model on fev-bench at release, and ahead of every
+  model on the CAFE benchmark.
 - **CPU and GPU support.** Run locally through the same Python API.
 - **Multivariate forecasting.** Turn relationships between signals into more accurate
   forecasts.
@@ -69,12 +70,38 @@ covariates, practical uses of the quantiles, and forecasting through missing dat
 
 ## Frontier performance
 
-**The #1 foundation model on fev-bench.**
+**The #1 foundation model on fev-bench at release.**
 
 [![Mean scaled quantile loss on fev-bench versus parameter count for ci-proto and other
 forecasting models. Lower is better.][frontier]][frontier]
 
 [frontier]: https://raw.githubusercontent.com/continuousintelligence/ci/main/assets/readme/ci_proto_pareto_frontier.png
+
+**Ahead of every model on CAFE.** As of 14 December 2026, ci-proto outperforms every model on
+the published [CAFE leaderboard](https://huggingface.co/spaces/Forgis/CAFE-leaderboard), a
+benchmark by Forgis for understanding physical systems through classification, anomaly
+detection and event forecasting. ci-proto was never trained on these tasks: the features
+come from the frozen forecasting model. The [features notebook][features] shows how to use them.
+
+<p>
+  <a href="https://raw.githubusercontent.com/continuousintelligence/ci/main/assets/readme/cafe_leaderboard.png">
+    <img src="https://raw.githubusercontent.com/continuousintelligence/ci/main/assets/readme/cafe_leaderboard.png"
+      alt="CAFE leaderboard with one model per developer: ci-proto first with a CAFE score of 75.04, ahead of Saturn-20M at 74.33 and Chronos-2 at 73.28."
+      width="480">
+  </a>
+</p>
+
+[features]: https://github.com/continuousintelligence/ci/blob/main/examples/features.ipynb
+
+**Live forecasts for European public health.** Every week, ci-proto forecasts influenza-like
+illness and acute respiratory infection across Europe on
+[RespiCast](https://respicast.ecdc.europa.eu/), the forecasting hub run by the European Centre
+for Disease Prevention and Control (ECDC). Replaying the 2025-26 season with only the data
+available at each deadline, ci-proto's forecasts had 29% lower error than the hub's ensemble
+and lower error than each of the 21 team models. The [RespiCast example][respicast] reproduces
+these results.
+
+[respicast]: https://github.com/continuousintelligence/ci/tree/main/examples/respicast
 
 ## Talk to the team
 
