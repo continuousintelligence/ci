@@ -109,7 +109,10 @@ def from_checkpoint(
     ):
         raise ValueError("ci-proto TTA requires symmetric quantiles centred on the median")
     model = model.to(device).eval()
-    from ._cuda import configure_backend
+    if device.type == "cpu" and tta["bfloat16"]:
+        from ._cpu import configure_backend
+    else:
+        from ._cuda import configure_backend
 
     configure_backend(model)
     return Forecaster(model, tta)

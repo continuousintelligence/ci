@@ -437,17 +437,30 @@ on first use and are cached.
 | `device` | Behaviour |
 | --- | --- |
 | `"auto"` | Uses an available CUDA GPU; otherwise CPU. Default. |
-| `"cpu"` | Uses portable PyTorch inference. |
+| `"cpu"` | Uses the fused CPU scan when supported, otherwise portable PyTorch. |
 | `"cuda"` | Uses CUDA; raises an error if unavailable. |
 
-Fused inference requires CUDA-enabled PyTorch, an Ampere-or-newer NVIDIA GPU, a
+Fused CUDA inference requires CUDA-enabled PyTorch, an Ampere-or-newer NVIDIA GPU, a
 580-series-or-newer driver, and a host C++ compiler. Replace CPU-only PyTorch to enable
 GPU inference.
 
 Inference runs on `model.device`. Tensor forecasts return on the input tensor's device,
 including its CUDA device index. NumPy and pandas outputs are on the CPU.
 
-`model.backend` is `"mamba3"` for fused CUDA inference or `"torch"` for the portable backend.
+On Linux x86-64, ci-proto can run the Mamba-3 recurrence with a fused CPU kernel.
+It requires AVX-512 BF16, a C++17 compiler with OpenMP support and the released
+rank-four Mamba-3 layout with BF16 enabled. The first eligible model load compiles
+the bundled source in a temporary directory and reuses the loaded library within
+the process. The compiler defaults to `c++` and can be set with `CXX`.
+
+The loader checks CPU features and PyTorch's BF16 reduction order. If the build
+or a compatibility check fails, inference uses portable PyTorch. To opt out,
+set `CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL=1` before loading the model.
+The backend choice leaves the checkpoint and test-time augmentation settings unchanged.
+
+`model.backend` reports `"mamba3"` for fused CUDA, `"mamba3_cpu"` for fused CPU,
+or `"torch"` for portable PyTorch. A batch whose reduction order is unrecognised
+uses the portable recurrence even when the CPU kernel is available.
 
 Reference results use H100 with PyTorch `2.13.0+cu130`. Reduced-precision results can vary
 across runtimes.

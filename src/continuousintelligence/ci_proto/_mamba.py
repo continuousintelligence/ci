@@ -113,8 +113,8 @@ class Mamba3Reference(nn.Module):
         self.D = nn.Parameter(torch.ones(self.nheads))
         self.out_proj = nn.Linear(self.d_inner, d_model, bias=False)
 
-    def forward(self, u: Tensor) -> Tensor:
-        batch, seq, _ = u.shape
+    def _project(self, u: Tensor) -> tuple[Tensor, ...]:
+        """Prepare per-step coefficients and unexpanded keys and queries for either CPU path."""
         bc = self.d_state * self.mimo_rank
         z, x, B, C, dd_dt, dd_A, trap, angles = torch.split(
             self.in_proj(u),
@@ -140,12 +140,17 @@ class Mamba3Reference(nn.Module):
         gate = torch.sigmoid(trap.to(torch.float32))
         beta = (1.0 - gate) * DT * alpha
         gamma = gate * DT
-        k = self.B_norm(B).expand(-1, -1, -1, self.nheads, -1).to(torch.float32)
-        q = self.C_norm(C).expand(-1, -1, -1, self.nheads, -1).to(torch.float32)
-        k = k + rearrange(self.B_bias, "h r n -> r h n")
-        q = q + rearrange(self.C_bias, "h r n -> r h n")
         turns = torch.tanh(angles.to(torch.float32))[:, :, None, :] * DT[..., None] * math.pi
         cumulative = torch.cumsum(turns, dim=1)
+        return z, x, self.B_norm(B), self.C_norm(C), alpha, beta, gamma, cumulative
+
+    def forward(self, u: Tensor) -> Tensor:
+        batch, seq, _ = u.shape
+        z, x, k, q, alpha, beta, gamma, cumulative = self._project(u)
+        k = k.expand(-1, -1, -1, self.nheads, -1).to(torch.float32)
+        q = q.expand(-1, -1, -1, self.nheads, -1).to(torch.float32)
+        k = k + rearrange(self.B_bias, "h r n -> r h n")
+        q = q + rearrange(self.C_bias, "h r n -> r h n")
         cos, sin = (torch.cos(cumulative)[:, :, None], torch.sin(cumulative)[:, :, None])
         q = _rotate_pairs(q, cos, sin, interleaved=not self.is_mimo)
         k = _rotate_pairs(k, cos, sin, interleaved=not self.is_mimo)
@@ -178,13 +183,25 @@ class Mamba3Reference(nn.Module):
 
 
 class Mamba3(Mamba3Reference):
-    """Checkpoint-compatible cell with fused CUDA inference when configured by the loader."""
+    """Checkpoint-compatible cell with optional fused CUDA and CPU inference."""
 
     fused = False
+    fused_cpu = False
 
     def forward(self, u: Tensor) -> Tensor:
         if self.fused and u.is_cuda and not torch.is_grad_enabled():
             from ._cuda import mamba3_forward
 
             return mamba3_forward(self, u)
+        if (
+            self.fused_cpu
+            and u.device.type == "cpu"
+            and not self.training
+            and not torch.is_grad_enabled()
+        ):
+            from ._cpu import mamba3_forward
+
+            result = mamba3_forward(self, u)
+            if result is not None:
+                return result
         return super().forward(u)
