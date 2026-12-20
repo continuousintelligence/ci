@@ -1,10 +1,20 @@
 // CI-Proto rank-4 Mamba-3 CPU inference. FP32 state with BF16 contractions.
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <immintrin.h>
+#include <memory>
+#include <new>
+#include <omp.h>
 
 namespace {
 constexpr int N = 128, P = 64, R = 4;
 using Vec = __m512;
+
+// Each worker needs 64 KiB of state, which can exceed an OpenMP thread stack.
+struct alignas(64) Workspace {
+    Vec state[P / 16][N], last[P / 16][N];
+};
 
 inline Vec bf(Vec x) {
     return _mm512_cvtpbh_ps(_mm512_cvtneps_pbh(x));
@@ -34,16 +44,22 @@ inline void rotate(float (&dst)[R][N], const float* src, const float* bias,
 }
 } // namespace
 
-extern "C" void ci_mamba3_scan(int batch, int length, int heads, int threads, int order,
+extern "C" bool ci_mamba3_scan(int batch, int length, int heads, int threads,
                      const float* kn, const float* qn, const float* kb, const float* qb,
                      const float* co, const float* si, const float* x, const float* wx,
                      const float* alpha, const float* beta, const float* gamma,
                      const float* skip, const float* gates, const float* wo,
                      uint16_t* out) {
-    #pragma omp parallel for schedule(static) num_threads(threads)
+    const int workers = std::min(threads, batch * heads);
+    std::unique_ptr<Workspace[]> work(new (std::nothrow) Workspace[workers]);
+    if (!work) return false;
+    #pragma omp parallel for schedule(static) num_threads(workers)
     for (int u = 0; u < batch * heads; ++u) {
         const int b = u / heads, h = u % heads;
-        alignas(64) Vec state[P / 16][N] = {}, last[P / 16][N] = {};
+        auto& workspace = work[omp_get_thread_num()];
+        std::memset(&workspace, 0, sizeof(workspace));
+        auto& state = workspace.state;
+        auto& last = workspace.last;
         alignas(64) float k[R][N], q[R][N];
         for (int t = 0; t < length; ++t) {
             const int row = b * length + t, i = row * heads + h;
@@ -58,7 +74,7 @@ extern "C" void ci_mamba3_scan(int batch, int length, int heads, int threads, in
                     raw[r] = xv * load(wx + (h * R + r) * P + p);
                     v[r] = bf(raw[r]);
                 }
-                // Follow the reference CPU BF16 matmul accumulation order.
+                // Use independent even and odd accumulators for the BF16 dot products.
                 // FMAs below have BF16 factors. Keep the FP32 state multiply
                 // and add operations separate (compile with -ffp-contract=off).
                 for (int block = 0; block < N; block += 32) {
@@ -86,17 +102,11 @@ extern "C" void ci_mamba3_scan(int batch, int length, int heads, int threads, in
                     Vec step = (bf(y[r]) + splat(skip[h]) * raw[r]) * load(gates + (i * R + r) * P + p);
                     part[r] = bf(step) * bf(load(wo + (h * R + r) * P + p));
                 }
-                // Match the reduction detected by _mix_order for this batch.
-                Vec result;
-                if (order == 0)
-                    result = ((part[0] + part[1]) + part[3]) + part[2];
-                else if (order == 1)
-                    result = (part[0] + part[2]) + (part[1] + part[3]);
-                else
-                    result = (part[0] + part[1]) + (part[2] + part[3]);
+                const Vec result = (part[0] + part[2]) + (part[1] + part[3]);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i * P + p),
                                     (__m256i)_mm512_cvtneps_pbh(result));
             }
         }
     }
+    return true;
 }

@@ -8,7 +8,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
-from functools import cache, lru_cache
+from functools import cache
 from pathlib import Path
 
 import torch
@@ -67,62 +67,9 @@ def _library() -> ctypes.CDLL | None:
             lib = ctypes.CDLL(str(output))
     except (OSError, subprocess.SubprocessError):
         return None
-    lib.ci_mamba3_scan.argtypes = [ctypes.c_int] * 5 + [ctypes.c_void_p] * 15
-    lib.ci_mamba3_scan.restype = None
+    lib.ci_mamba3_scan.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 15
+    lib.ci_mamba3_scan.restype = ctypes.c_bool
     return lib
-
-
-@lru_cache(maxsize=32)
-@torch.inference_mode()
-def _mix_order(batch: int, threads: int) -> int | None:
-    """Match the four-term reduction chosen by this CPU backend.
-
-    PyTorch's choice can depend on the batch size, build and thread count.
-    Each test cancels two large terms, exposing which additions lost the
-    small term. A new arithmetic order should use the reference path.
-    """
-    tiny = 2.0**-25
-    terms = torch.tensor(
-        [[1, tiny, -1, 0], [1, -1, tiny, 0], [1, 0, tiny, -1], [1, 0, -1, tiny]],
-        device="cpu",
-        dtype=torch.float32,
-    )
-    x = torch.zeros((batch, 4, 20, 64), device="cpu", dtype=torch.float32)
-    x[:, :, :, :4] = terms.T[:, None, :]
-    w = torch.ones((20, 4, 64), device="cpu", dtype=torch.float32)
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        probe = torch.einsum("brhp,hrp->bhp", x, w)[0, 0, :4].float()
-    a, b, c, d = terms.unbind(1)
-    # Corresponds to the three final reductions in _cpu_scan.cc.
-    for order, expected in enumerate((((a + b) + d) + c, (a + c) + (b + d), (a + b) + (c + d))):
-        if torch.equal(probe, expected):
-            return order
-    return None
-
-
-@torch.inference_mode()
-def _compatible() -> bool:
-    """Probe the BF16 outer product and 32-element readout groups."""
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        tiny = 2.0**-25
-        terms = torch.tensor(
-            [[1.0, tiny, -1.0, 0.0], [1.0, -1.0, tiny, 0.0]],
-            device="cpu",
-            dtype=torch.float32,
-        )
-        k = torch.zeros((1, 4, 20, 128), device="cpu", dtype=torch.float32)
-        k[:, :, :, :2] = terms.T[:, None, :]
-        v = torch.ones((1, 4, 20, 64), device="cpu", dtype=torch.float32)
-        current = torch.einsum("brhn,brhp->bhpn", k, v)
-        if current[0, 0, 0, :2].tolist() != [tiny, 0.0]:
-            return False
-        state = torch.zeros((1, 20, 64, 128), device="cpu", dtype=torch.float32)
-        state[:, :, 0, :4] = terms[0]
-        state[:, :, 1, 0] = 1.0
-        state[:, :, 1, 1] = tiny
-        state[:, :, 1, 32] = -1.0
-        readout = torch.einsum("bhpn,brhn->brhp", state, torch.ones_like(k))
-        return readout[0, 0, 0, :2].tolist() == [tiny, 0.0]
 
 
 def configure_backend(model: nn.Module) -> None:
@@ -143,19 +90,13 @@ def configure_backend(model: nn.Module) -> None:
         return
     if _library() is None:
         return
-    try:
-        if not _compatible() or _mix_order(17, torch.get_num_threads()) is None:
-            return
-    except RuntimeError:
-        # The installed PyTorch build may lack CPU BF16 contractions.
-        return
     for cell in cells:
         cell.fused_cpu = True
     model.backend = "mamba3_cpu"
 
 
 def mamba3_forward(cell: Mamba3, u: Tensor) -> Tensor | None:
-    """Use the native recurrence when this call matches the probed arithmetic."""
+    """Run the native BF16 recurrence for eligible inference calls."""
     if (
         not torch.is_autocast_enabled("cpu")
         or torch.get_autocast_dtype("cpu") != torch.bfloat16
@@ -170,8 +111,7 @@ def mamba3_forward(cell: Mamba3, u: Tensor) -> Tensor | None:
     if b * length * h * 512 >= 2**31:
         return None
     lib = _library()
-    order = _mix_order(b, torch.get_num_threads())
-    if lib is None or order is None:
+    if lib is None:
         return None
     z, x, k, q, alpha, beta, gamma, theta = cell._project(u)
     gates = F.silu(z.unsqueeze(-2) * cell.mimo_z.float(), inplace=True)
@@ -201,13 +141,14 @@ def mamba3_forward(cell: Mamba3, u: Tensor) -> Tensor | None:
             raise ValueError("Invalid buffer for rank-4 scan")
         args.append(t.float().contiguous())
     out = torch.empty((b, length, h * 64), device="cpu", dtype=torch.bfloat16)
-    lib.ci_mamba3_scan(
+    ok = lib.ci_mamba3_scan(
         b,
         length,
         h,
         torch.get_num_threads(),
-        order,
         *(t.data_ptr() for t in args),
         out.data_ptr(),
     )
+    if not ok:  # Could not allocate the native per-thread workspace.
+        return None
     return cell.out_proj(out.to(u.dtype))

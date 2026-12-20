@@ -1,4 +1,4 @@
-"""Automatic CPU dispatch, portable fallbacks and numerical parity for the native scan."""
+"""Automatic CPU dispatch, portable fallbacks and numerical accuracy for the native scan."""
 
 import subprocess
 from unittest.mock import Mock
@@ -52,19 +52,17 @@ def test_unavailable_native_library_falls_back(reason, monkeypatch):
     assert run.call_count == int(reason in ("build", "timeout"))
 
 
-def test_unrecognised_arithmetic_uses_reference(cell, monkeypatch):
-    monkeypatch.setattr(_cpu, "_library", object)
-    monkeypatch.setattr(_cpu, "_compatible", lambda: False)
-    _cpu.configure_backend(cell)
-    assert cell.backend == "torch"
+def test_native_workspace_failure_uses_reference(cell, monkeypatch):
     monkeypatch.delenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", raising=False)
-    monkeypatch.setattr(_cpu, "_compatible", lambda: True)
-    monkeypatch.setattr(_cpu, "_mix_order", lambda batch, threads: 0 if batch == 17 else None)
+    lib = Mock()
+    lib.ci_mamba3_scan.return_value = False
+    monkeypatch.setattr(_cpu, "_library", lambda: lib)
     _cpu.configure_backend(cell)
     assert cell.backend == "mamba3_cpu"
     x = torch.randn(1, 3, 640)
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
         assert torch.equal(cell(x), Mamba3Reference.forward(cell, x))
+    lib.ci_mamba3_scan.assert_called_once()
 
 
 def test_training_gradients_and_float32_use_reference(cell, monkeypatch):
@@ -82,11 +80,18 @@ def test_training_gradients_and_float32_use_reference(cell, monkeypatch):
             assert torch.equal(cell(x), Mamba3Reference.forward(cell, x))
 
 
+def _assert_bf16_close(actual, expected):
+    """Use the same relative RMS error limit as the fused CUDA BF16 cell."""
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    error = (actual.float() - expected.float()).norm()
+    assert error <= 0.01 * expected.float().norm()
+
+
 def test_fused_cpu_matches_reference_and_reuses_library(cell, monkeypatch):
-    """Cover single series, the short-row boundary and covariate/augmentation batches."""
+    """Cover single series, longer sequences and covariate/augmentation batches."""
     _cpu.configure_backend(cell)
     if cell.backend != "mamba3_cpu":
-        pytest.skip("Needs Linux x86-64, AVX-512 BF16, OpenMP and compatible PyTorch arithmetic")
+        pytest.skip("Needs Linux x86-64, AVX-512 BF16 and a C++17 compiler with OpenMP")
     lib = _cpu._library()
     native = Mock(wraps=lib.ci_mamba3_scan)
     monkeypatch.setattr(lib, "ci_mamba3_scan", native)
@@ -95,12 +100,12 @@ def test_fused_cpu_matches_reference_and_reuses_library(cell, monkeypatch):
         for batch, length in cases:
             x = torch.randn(batch, length, 640)
             expected = Mamba3Reference.forward(cell, x)
-            torch.testing.assert_close(cell(x), expected, atol=0, rtol=0)
+            _assert_bf16_close(cell(x), expected)
     assert _cpu._library() is lib
     assert native.call_count == len(cases)
 
 
-def test_loader_selects_cpu_scan_without_changing_forecasts(release_files, monkeypatch):
+def test_loader_selects_cpu_scan_and_preserves_forecast_accuracy(release_files, monkeypatch):
     """Exercise the public API with sign flip, covariates and a single full-size Mamba block."""
     path, tta = release_files
     payload = torch.load(path, weights_only=True)
@@ -125,4 +130,4 @@ def test_loader_selects_cpu_scan_without_changing_forecasts(release_files, monke
     known = torch.randn(2, 18)
     expected = portable.forecast(history, horizon=5, future_covariates=known)
     actual = fused.forecast(history, horizon=5, future_covariates=known)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    _assert_bf16_close(actual, expected)

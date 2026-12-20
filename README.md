@@ -453,14 +453,15 @@ rank-four Mamba-3 layout with BF16 enabled. The first eligible model load compil
 the bundled source in a temporary directory and reuses the loaded library within
 the process. The compiler defaults to `c++` and can be set with `CXX`.
 
-The loader checks CPU features and PyTorch's BF16 reduction order. If the build
-or a compatibility check fails, inference uses portable PyTorch. To opt out,
-set `CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL=1` before loading the model.
-The backend choice leaves the checkpoint and test-time augmentation settings unchanged.
+The loader checks CPU features before compiling. If the required instructions
+are unavailable or the build fails, inference uses portable PyTorch. Set
+`CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL=1` before loading to use the portable
+CPU path. The fused scan accumulates BF16 products in a fixed order. Rounding
+can differ from PyTorch, so switching backends can change individual forecasts.
+The checkpoint and test-time augmentation settings stay the same.
 
 `model.backend` reports `"mamba3"` for fused CUDA, `"mamba3_cpu"` for fused CPU,
-or `"torch"` for portable PyTorch. A batch whose reduction order is unrecognised
-uses the portable recurrence even when the CPU kernel is available.
+or `"torch"` for portable PyTorch.
 
 Reference results use H100 with PyTorch `2.13.0+cu130`. Reduced-precision results can vary
 across runtimes.
