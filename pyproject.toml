@@ -49,6 +49,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "continuousintelligence" = ["_data/*.csv", "_data/NOTICE"]
 "continuousintelligence._vendor.mamba3" = ["LICENSE"]
+"continuousintelligence.ci_proto" = ["_cpu_scan.cc"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

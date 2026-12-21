@@ -79,6 +79,7 @@ def from_checkpoint(
     tta_config: str | Path,
     device: torch.device,
     *,
+    allow_cpu_kernel: bool,
     tta_overrides: dict[str, bool | int | float] | None = None,
 ) -> Forecaster:
     """Build ci-proto from a loaded checkpoint and its calibration."""
@@ -109,7 +110,10 @@ def from_checkpoint(
     ):
         raise ValueError("ci-proto TTA requires symmetric quantiles centred on the median")
     model = model.to(device).eval()
-    from ._cuda import configure_backend
+    if device.type == "cpu" and allow_cpu_kernel and tta["bfloat16"]:
+        from ._cpu import configure_backend
+    else:
+        from ._cuda import configure_backend
 
     configure_backend(model)
     return Forecaster(model, tta)

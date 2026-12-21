@@ -8,6 +8,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CPU_SOURCE = "continuousintelligence/ci_proto/_cpu_scan.cc"
 LICENSE_EXPRESSION = "LicenseRef-ci-proto AND Apache-2.0 AND CC-BY-4.0"
 LICENSE_FILES = {
     "LICENCE",
@@ -42,6 +43,7 @@ def test_distribution_contents() -> None:
         with zipfile.ZipFile(path) as archive:
             for entry in archive.infolist():
                 _check_file(entry.filename, entry.file_size)
+            assert archive.read(CPU_SOURCE) == (ROOT / "src" / CPU_SOURCE).read_bytes()
             metadata_path = next(name for name in archive.namelist() if name.endswith("/METADATA"))
             metadata = BytesParser().parsebytes(archive.read(metadata_path))
             assert metadata["License-Expression"] == LICENSE_EXPRESSION
@@ -59,6 +61,8 @@ def test_distribution_contents() -> None:
             for entry in archive.getmembers():
                 _check_file(entry.name, entry.size)
             folder = archive.getnames()[0].split("/")[0]
+            with archive.extractfile(f"{folder}/src/{CPU_SOURCE}") as handle:
+                assert handle.read() == (ROOT / "src" / CPU_SOURCE).read_bytes()
             for name in LICENSE_FILES:
                 with archive.extractfile(f"{folder}/{name}") as handle:
                     assert handle.read() == (ROOT / name).read_bytes()

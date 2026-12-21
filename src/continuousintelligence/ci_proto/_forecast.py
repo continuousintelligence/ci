@@ -52,7 +52,7 @@ class Forecaster:
 
     @property
     def backend(self) -> str:
-        """Selected inference backend: ``mamba3`` (fused CUDA) or ``torch`` (portable)."""
+        """Selected backend: ``mamba3`` (CUDA), ``mamba3_cpu`` (CPU) or ``torch`` (portable)."""
         return getattr(self._model, "backend", "torch")
 
     def forecast(

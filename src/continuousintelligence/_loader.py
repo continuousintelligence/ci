@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import re
 from contextlib import nullcontext
 from functools import cache
@@ -117,13 +118,24 @@ def load_model(
     raise ``ValueError``. The same overrides apply to the lazily loaded long
     checkpoint. Neither the file nor the supplied dictionary is modified.
     """
-    tta_overrides = dict(tta_overrides) if tta_overrides is not None else None
-    placement = _device(device)
-    path, tta_path, info_path = _files(checkpoint, tta_config, revision)
-    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     from .ci_proto._checkpoint import from_checkpoint
 
-    forecaster = from_checkpoint(payload, tta_path, placement, tta_overrides=tta_overrides)
+    tta_overrides = dict(tta_overrides) if tta_overrides is not None else None
+    allow_cpu_kernel = os.environ.get("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL") != "1"
+    placement = _device(device)
+    path, tta_path, info_path = _files(checkpoint, tta_config, revision)
+
+    def load_checkpoint(weights: Path) -> Forecaster:
+        payload = torch.load(weights, map_location="cpu", weights_only=True, mmap=True)
+        return from_checkpoint(
+            payload,
+            tta_path,
+            placement,
+            tta_overrides=tta_overrides,
+            allow_cpu_kernel=allow_cpu_kernel,
+        )
+
+    forecaster = load_checkpoint(path)
     placement = forecaster.device
     if info_path is not None:
         forecaster._info = _model_info(info_path, forecaster)
@@ -136,9 +148,7 @@ def load_model(
         def load_long() -> Forecaster:
             context = torch.cuda.device(placement) if placement.type == "cuda" else nullcontext()
             with context:
-                long = load_model(
-                    long_path, tta_path, device=placement.type, tta_overrides=tta_overrides
-                )
+                long = load_checkpoint(long_path)
             if not torch.equal(long.quantiles, quantiles) or (
                 long._model.config.future_len != future_len
             ):

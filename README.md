@@ -437,17 +437,34 @@ on first use and are cached.
 | `device` | Behaviour |
 | --- | --- |
 | `"auto"` | Uses an available CUDA GPU; otherwise CPU. Default. |
-| `"cpu"` | Uses portable PyTorch inference. |
+| `"cpu"` | Uses the fused CPU scan when supported, otherwise portable PyTorch. |
 | `"cuda"` | Uses CUDA; raises an error if unavailable. |
 
-Fused inference requires CUDA-enabled PyTorch, an Ampere-or-newer NVIDIA GPU, a
+Fused CUDA inference requires CUDA-enabled PyTorch, an Ampere-or-newer NVIDIA GPU, a
 580-series-or-newer driver, and a host C++ compiler. Replace CPU-only PyTorch to enable
 GPU inference.
 
 Inference runs on `model.device`. Tensor forecasts return on the input tensor's device,
 including its CUDA device index. NumPy and pandas outputs are on the CPU.
 
-`model.backend` is `"mamba3"` for fused CUDA inference or `"torch"` for the portable backend.
+On Linux x86-64, ci-proto can run the Mamba-3 recurrence with a fused CPU kernel.
+It requires AVX-512 BF16, a C++17 compiler with OpenMP support and the released
+rank-four Mamba-3 layout with BF16 enabled. The first eligible model load compiles
+the bundled source in a temporary directory and reuses the loaded library within
+the process. The compiler defaults to `c++` and can be set with `CXX`.
+
+The loader checks CPU features before compiling. If the required instructions
+are unavailable or the build fails, inference uses portable PyTorch. Set
+`CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL=1` before loading to use the portable
+CPU path. The loader reads this setting once per `load_model()` call and applies
+it to both the primary and long-context checkpoints.
+
+The fused scan accumulates BF16 products in a fixed order. Rounding
+can differ from PyTorch, so switching backends can change individual forecasts.
+The checkpoint and test-time augmentation settings stay the same.
+
+`model.backend` reports `"mamba3"` for fused CUDA, `"mamba3_cpu"` for fused CPU,
+or `"torch"` for portable PyTorch.
 
 Reference results use H100 with PyTorch `2.13.0+cu130`. Reduced-precision results can vary
 across runtimes.
