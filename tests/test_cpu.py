@@ -52,6 +52,17 @@ def test_unavailable_native_library_falls_back(reason, monkeypatch):
     assert run.call_count == int(reason in ("build", "timeout"))
 
 
+def test_missing_scan_symbol_falls_back(monkeypatch):
+    """A successful build can still hide the entry point with -fvisibility=hidden."""
+    monkeypatch.setattr(_cpu, "_supported_cpu", lambda: True)
+    monkeypatch.setattr(_cpu.shutil, "which", lambda name: name)
+    monkeypatch.setattr(_cpu.subprocess, "run", Mock())
+    load = Mock(return_value=object())
+    monkeypatch.setattr(_cpu.ctypes, "CDLL", load)
+    assert _cpu._library.__wrapped__() is None
+    load.assert_called_once()
+
+
 def test_native_workspace_failure_uses_reference(cell, monkeypatch):
     monkeypatch.delenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", raising=False)
     lib = Mock()

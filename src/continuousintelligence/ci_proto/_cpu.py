@@ -65,10 +65,11 @@ def _library() -> ctypes.CDLL | None:
                 timeout=30,
             )
             lib = ctypes.CDLL(str(output))
-    except (OSError, subprocess.SubprocessError):
+        scan = lib.ci_mamba3_scan
+    except (OSError, subprocess.SubprocessError, AttributeError):
         return None
-    lib.ci_mamba3_scan.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 15
-    lib.ci_mamba3_scan.restype = ctypes.c_bool
+    scan.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 15
+    scan.restype = ctypes.c_bool
     return lib
 
 
