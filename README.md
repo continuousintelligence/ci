@@ -456,7 +456,10 @@ the process. The compiler defaults to `c++` and can be set with `CXX`.
 The loader checks CPU features before compiling. If the required instructions
 are unavailable or the build fails, inference uses portable PyTorch. Set
 `CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL=1` before loading to use the portable
-CPU path. The fused scan accumulates BF16 products in a fixed order. Rounding
+CPU path. The loader reads this setting once per `load_model()` call and applies
+it to both the primary and long-context checkpoints.
+
+The fused scan accumulates BF16 products in a fixed order. Rounding
 can differ from PyTorch, so switching backends can change individual forecasts.
 The checkpoint and test-time augmentation settings stay the same.
 

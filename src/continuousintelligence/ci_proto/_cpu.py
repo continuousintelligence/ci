@@ -79,7 +79,7 @@ def configure_backend(model: nn.Module) -> None:
     cells = [cell for cell in model.modules() if isinstance(cell, Mamba3)]
     for cell in cells:
         cell.fused_cpu = False
-    if not cells or os.environ.get("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL") == "1":
+    if not cells:
         return
     if any(
         cell.in_proj.weight.device.type != "cpu"

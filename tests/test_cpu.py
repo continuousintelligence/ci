@@ -24,15 +24,12 @@ def cell():
         yield block
 
 
-def test_ineligible_models_never_compile(release_files, cell, monkeypatch):
+def test_ineligible_models_never_compile(release_files, monkeypatch):
     build = Mock(side_effect=AssertionError("unexpected native build"))
     monkeypatch.setattr(_cpu, "_library", build)
     for bf16 in (True, False):
         model = load_model(*release_files, device="cpu", tta_overrides={"bfloat16": bf16})
         assert model.backend == "torch"
-    monkeypatch.setenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", "1")
-    _cpu.configure_backend(cell)
-    assert cell.backend == "torch" and not cell.fused_cpu
     build.assert_not_called()
 
 
@@ -64,7 +61,6 @@ def test_missing_scan_symbol_falls_back(monkeypatch):
 
 
 def test_native_workspace_failure_uses_reference(cell, monkeypatch):
-    monkeypatch.delenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", raising=False)
     lib = Mock()
     lib.ci_mamba3_scan.return_value = False
     monkeypatch.setattr(_cpu, "_library", lambda: lib)
@@ -144,10 +140,9 @@ def test_fused_cpu_matches_reference_and_reuses_library(cell, native_scan):
     assert native_scan.call_count == len(cases)
 
 
-def test_loader_selects_cpu_scan_and_preserves_forecast_accuracy(
-    release_files, monkeypatch, native_scan
-):
-    """Exercise the public API with sign flip, covariates and a single full-size Mamba block."""
+@pytest.fixture
+def cpu_checkpoint(release_files):
+    """One full-size Mamba block eligible for the native CPU scan."""
     path, tta = release_files
     payload = torch.load(path, weights_only=True)
     config = payload["hyper_parameters"]["model"]
@@ -157,6 +152,39 @@ def test_loader_selects_cpu_scan_and_preserves_forecast_accuracy(
     )
     payload["state_dict"] = Model(config).state_dict()
     torch.save(payload, path)
+    return path, tta
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_lazy_long_model_keeps_cpu_kernel_setting(cpu_checkpoint, monkeypatch, disabled):
+    path, tta = cpu_checkpoint
+    bundle = tta.parent
+    path.rename(bundle / "model.ckpt")
+    (bundle / "model-long.ckpt").hardlink_to(bundle / "model.ckpt")
+    library = Mock(return_value=object())
+    monkeypatch.setattr(_cpu, "_library", library)
+    flag = "CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL"
+    if disabled:
+        monkeypatch.setenv(flag, "1")
+    else:
+        monkeypatch.delenv(flag, raising=False)
+    model = load_model(bundle, device="cpu", tta_overrides={"bfloat16": True})
+    assert model.backend == ("torch" if disabled else "mamba3_cpu")
+
+    if disabled:
+        monkeypatch.delenv(flag)
+    else:
+        monkeypatch.setenv(flag, "1")
+    assert model._long_model().backend == model.backend
+    if disabled:
+        library.assert_not_called()
+
+
+def test_loader_selects_cpu_scan_and_preserves_forecast_accuracy(
+    cpu_checkpoint, monkeypatch, native_scan
+):
+    """Exercise the public API with sign flip, covariates and a single full-size Mamba block."""
+    path, tta = cpu_checkpoint
 
     monkeypatch.setenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", "1")
     portable = load_model(path, tta, device="cpu", tta_overrides={"bfloat16": True})
