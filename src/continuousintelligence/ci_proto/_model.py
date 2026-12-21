@@ -23,7 +23,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ._mamba import Mamba3, RMSNorm
+from ._mamba import Mamba3, MambaState, RMSNorm
 
 
 class ResidualBlock(nn.Module):
@@ -397,6 +397,41 @@ class Model(nn.Module):
             len(cfg.quantiles) * cfg.output_patch_size,
             act,
         )
+
+    def stream_tokens(
+        self,
+        values: Tensor,
+        states: tuple[MambaState, ...] | None,
+        layout: ForecastLayout,
+    ) -> tuple[Tensor, tuple[MambaState, ...]]:
+        """Evaluate normalised ``[rows, tokens, patch]`` observations causally.
+
+        Only target and past-covariate roles are supported. Attention is within
+        each token, so fixed groups require no growing attention cache.
+        """
+        if layout.reverse_indices.numel():
+            raise ValueError("streaming cannot cache bidirectional future covariates")
+        present = (~torch.isnan(values)).to(values.dtype)
+        x = self.input_patch_embedding(
+            torch.cat((torch.nan_to_num(values, nan=0.0), present), dim=-1)
+        )
+        updated = []
+        for index, block in enumerate(self.stack):
+            mixer = block.time_mixer
+            mixed, state = mixer.fwd_cell.mamba.forward_state(
+                mixer.norm_lstm(x), None if states is None else states[index]
+            )
+            updated.append(state)
+            x = x + mixed
+            x = x + mixer.ffn(mixer.norm_ffn(x))
+            x = block.variate_mixer(x.transpose(0, 1), layout.packing).transpose(0, 1)
+        # Copy the last token: retaining a view would retain all warm-up activations.
+        return x[:, -1:].clone(), tuple(updated)
+
+    def stream_project(self, token: Tensor) -> Tensor:
+        """Project one final token to a normalised next-patch quantile field."""
+        out = self.output_patch_embedding(self.stack_out_norm(token))
+        return out[:, 0].unflatten(-1, (len(self.config.quantiles), self.config.output_patch_size))
 
     def forward(
         self,

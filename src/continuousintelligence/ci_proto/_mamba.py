@@ -15,6 +15,7 @@ Upstream portions are licensed under Apache-2.0; see NOTICE.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -69,6 +70,24 @@ def _rotate_pairs(x: Tensor, cos: Tensor, sin: Tensor, interleaved: bool) -> Ten
     return torch.cat([rotated_first, rotated_second], dim=-1)
 
 
+@dataclass(frozen=True)
+class MambaState:
+    """SSM, previous rotated keys/values and rotary phase, treated as immutable.
+
+    Keeping K/V rather than their outer product matches the CUDA decode cache
+    and avoids storing a second SSM-sized matrix.
+    """
+
+    ssm: Tensor
+    key: Tensor
+    value: Tensor
+    phase: Tensor
+
+    @property
+    def tensors(self) -> tuple[Tensor, ...]:
+        return self.ssm, self.key, self.value, self.phase
+
+
 class Mamba3Reference(nn.Module):
     """Mamba-3 block evaluated step by step in plain PyTorch."""
 
@@ -114,7 +133,7 @@ class Mamba3Reference(nn.Module):
         self.out_proj = nn.Linear(self.d_inner, d_model, bias=False)
 
     def _project(self, u: Tensor) -> tuple[Tensor, ...]:
-        """Prepare per-step coefficients and unexpanded keys and queries for either CPU path."""
+        """Prepare coefficients and unexpanded keys and queries for CPU and portable scans."""
         bc = self.d_state * self.mimo_rank
         z, x, B, C, dd_dt, dd_A, trap, angles = torch.split(
             self.in_proj(u),
@@ -145,8 +164,22 @@ class Mamba3Reference(nn.Module):
         return z, x, self.B_norm(B), self.C_norm(C), alpha, beta, gamma, cumulative
 
     def forward(self, u: Tensor) -> Tensor:
+        # Portable batch calls must bypass the optional CUDA streaming decoder.
+        return Mamba3Reference.forward_state(self, u)[0]
+
+    def forward_state(
+        self, u: Tensor, state: MambaState | None = None
+    ) -> tuple[Tensor, MambaState]:
+        """Continue the portable recurrence on CPU or CUDA without mutating ``state``.
+
+        The fused batch kernels do not accept or return the continuation state.
+        """
         batch, seq, _ = u.shape
+        if seq < 1:
+            raise ValueError("Mamba continuation requires at least one token")
         z, x, k, q, alpha, beta, gamma, cumulative = self._project(u)
+        if state is not None:
+            cumulative = cumulative + state.phase[:, None]
         k = k.expand(-1, -1, -1, self.nheads, -1).to(torch.float32)
         q = q.expand(-1, -1, -1, self.nheads, -1).to(torch.float32)
         k = k + rearrange(self.B_bias, "h r n -> r h n")
@@ -159,18 +192,29 @@ class Mamba3Reference(nn.Module):
             gates = torch.einsum("blhp,hrp->blrhp", z, self.mimo_z.to(torch.float32))
         else:
             v, gates = (x[:, :, None], z[:, :, None])
-        state = u.new_zeros((batch, self.nheads, self.headdim, self.d_state), dtype=torch.float32)
-        previous = torch.zeros_like(state)
+        if state is None:
+            memory = u.new_zeros(
+                (batch, self.nheads, self.headdim, self.d_state), dtype=torch.float32
+            )
+            previous = torch.zeros_like(memory)
+        else:
+            memory = state.ssm
+            prior_v = (
+                torch.einsum("bhp,hrp->brhp", state.value, self.mimo_x.float())
+                if self.is_mimo
+                else state.value[:, None]
+            )
+            previous = torch.einsum("brhn,brhp->bhpn", state.key, prior_v)
         outputs = []
         for t in range(seq):
             current = torch.einsum("brhn,brhp->bhpn", k[:, t], v[:, t])
-            state = (
-                alpha[:, t, :, None, None] * state
+            memory = (
+                alpha[:, t, :, None, None] * memory
                 + beta[:, t, :, None, None] * previous
                 + gamma[:, t, :, None, None] * current
             )
             previous = current
-            step = torch.einsum("bhpn,brhn->brhp", state, q[:, t])
+            step = torch.einsum("bhpn,brhn->brhp", memory, q[:, t])
             step = step + self.D[None, None, :, None] * v[:, t]
             step = step * F.silu(gates[:, t])
             if self.is_mimo:
@@ -179,7 +223,11 @@ class Mamba3Reference(nn.Module):
                 step = step[:, 0]
             outputs.append(step)
         y = rearrange(torch.stack(outputs, dim=1), "b l h p -> b l (h p)")
-        return self.out_proj(y.to(u.dtype))
+        # Clone the slice so a small phase tensor cannot retain a sequence buffer.
+        continuation = MambaState(
+            memory, k[:, -1].clone(), x[:, -1].clone(), cumulative[:, -1].clone()
+        )
+        return self.out_proj(y.to(u.dtype)), continuation
 
 
 class Mamba3(Mamba3Reference):
@@ -187,6 +235,16 @@ class Mamba3(Mamba3Reference):
 
     fused = False
     fused_cpu = False
+    streaming = False
+
+    def forward_state(
+        self, u: Tensor, state: MambaState | None = None
+    ) -> tuple[Tensor, MambaState]:
+        if self.streaming and u.is_cuda and not torch.is_grad_enabled():
+            from ._cuda import mamba3_decode
+
+            return mamba3_decode(self, u, state)
+        return super().forward_state(u, state)
 
     def forward(self, u: Tensor) -> Tensor:
         if self.fused and u.is_cuda and not torch.is_grad_enabled():

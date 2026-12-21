@@ -198,6 +198,14 @@ def test_loader_selects_cpu_scan_and_preserves_forecast_accuracy(
     known = torch.randn(2, 18)
     expected = portable.forecast(history, horizon=5, future_covariates=known)
     native_scan.reset_mock()
+
+    # A stream on the same model needs continuation state. Batch scans must stay enabled.
+    stream = fused.stream(history[:, :-4])
+    stream.update(history[:, -4:])
+    assert stream.backend == "torch"
+    assert stream.forecast(horizon=5).isfinite().all()
+    native_scan.assert_not_called()
+    assert fused.backend == "mamba3_cpu"
     actual = fused.forecast(history, horizon=5, future_covariates=known)
     native_scan.assert_called_once()
     _assert_bf16_close(actual, expected)
