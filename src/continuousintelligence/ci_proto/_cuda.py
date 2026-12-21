@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch import Tensor, nn
 
-from ._mamba import Mamba3
+from ._mamba import Mamba3, MambaState, _rotate_pairs
 
 
 def configure_backend(model: nn.Module) -> None:
@@ -133,3 +133,130 @@ def mamba3_forward(cell: Mamba3, u: Tensor) -> Tensor:
             dtype=x.dtype,
         )
     return cell.out_proj(rearrange(y, "b l h p -> b l (h p)").to(u.dtype))[:, :seq]
+
+
+def configure_streaming(model: nn.Module) -> str:
+    """Use the upstream CuTe decode kernel on supported Hopper cells.
+
+    Selection is independent of the batch backend. CPU, other GPU architectures
+    and unsupported cell geometry retain the portable continuation path.
+    """
+    cells = [cell for cell in model.modules() if isinstance(cell, Mamba3)]
+    for cell in cells:
+        cell.streaming = False
+    device = next(model.parameters()).device
+    if device.type != "cuda" or torch.version.hip is not None or not cells:
+        return "torch"
+    # Upstream's decode path is validated on H100. Keep other architectures on
+    # the portable path until their kernel tests have been run.
+    if torch.cuda.get_device_capability(device)[0] != 9 or any(
+        # Upstream's 32-state decode failed numerical agreement on H100.
+        cell.d_state not in (64, 128)
+        or cell.headdim not in (64, 128)
+        # The upstream fake-tensor launcher assumes 16-byte aligned head strides.
+        or cell.nheads % 4
+        or cell.mimo_rank not in (1, 2, 4, 8)
+        for cell in cells
+    ):
+        return "torch"
+    try:
+        from .._vendor.mamba3.mamba3_step_fn import mamba3_step_fn  # noqa: F401
+    except (ImportError, OSError) as error:
+        warnings.warn(
+            "Mamba-3 CUDA streaming is unavailable; install "
+            f"continuousintelligence[cuda-streaming]. Using PyTorch: {error}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return "torch"
+    for cell in cells:
+        cell.streaming = True
+    return "mamba3-step"
+
+
+def mamba3_decode(cell: Mamba3, u: Tensor, state: MambaState | None) -> tuple[Tensor, MambaState]:
+    """Continue complete tokens using upstream's out-of-place CuTe SSM update."""
+    from .._vendor.mamba3.mamba3_step_fn import mamba3_step_fn
+
+    batch, length, _ = u.shape
+    if length < 1:
+        raise ValueError("Mamba continuation requires at least one token")
+    bc = cell.d_state * cell.mimo_rank
+    z, x, B, C, dd_dt, dd_A, trap, angles = torch.split(
+        cell.in_proj(u),
+        [
+            cell.d_inner,
+            cell.d_inner,
+            bc,
+            bc,
+            cell.nheads,
+            cell.nheads,
+            cell.nheads,
+            cell.num_rope_angles,
+        ],
+        dim=-1,
+    )
+    x = rearrange(x, "b l (h p) -> b l h p", p=cell.headdim).float()
+    z = rearrange(z, "b l (h p) -> b l h p", p=cell.headdim).float()
+    B = rearrange(B, "b l (r n) -> b l r 1 n", r=cell.mimo_rank)
+    C = rearrange(C, "b l (r n) -> b l r 1 n", r=cell.mimo_rank)
+    k = cell.B_norm(B).float() + rearrange(cell.B_bias, "h r n -> r h n")
+    q = cell.C_norm(C).float() + rearrange(cell.C_bias, "h r n -> r h n")
+    A = (-F.softplus(dd_A.float())).clamp(max=-1e-4)
+    dt = F.softplus(dd_dt.float() + cell.dt_bias)
+    trap = trap.float().sigmoid()
+    phase = torch.cumsum(torch.tanh(angles.float())[:, :, None] * dt[..., None] * torch.pi, dim=1)
+    if state is None:
+        state = MambaState(
+            u.new_zeros(batch, cell.nheads, cell.headdim, cell.d_state),
+            u.new_zeros(batch, cell.mimo_rank, cell.nheads, cell.d_state),
+            u.new_zeros(batch, cell.nheads, cell.headdim),
+            u.new_zeros(batch, cell.nheads, cell.num_rope_angles),
+        )
+    phase = phase + state.phase[:, None]
+    cos, sin = phase[:, :, None].cos(), phase[:, :, None].sin()
+    k = _rotate_pairs(k, cos, sin, interleaved=not cell.is_mimo)
+    q = _rotate_pairs(q, cos, sin, interleaved=not cell.is_mimo)
+    projections = (
+        tuple(
+            rearrange(p, "h r d -> r h d").contiguous()
+            for p in (cell.mimo_x, cell.mimo_o, cell.mimo_z)
+        )
+        if cell.is_mimo
+        else (u.new_ones(1, cell.nheads, cell.headdim),) * 3
+    )
+    xproj, outproj, zproj = projections
+    memory, key, value = state.ssm, state.key, state.value
+    outputs = []
+    with torch.cuda.device(u.device):
+        for index in range(length):
+            next_memory = torch.empty_like(memory)
+            next_key = k[:, index].contiguous()
+            next_value = x[:, index].contiguous()
+            out = torch.empty_like(next_value)
+            mamba3_step_fn(
+                memory,
+                key,
+                value,
+                A[:, index].contiguous(),
+                next_key,
+                q[:, index].contiguous(),
+                cell.D,
+                next_value,
+                dt[:, index].contiguous(),
+                trap[:, index].contiguous(),
+                xproj,
+                outproj=outproj,
+                state_out=next_memory,
+                out=out,
+                z=z[:, index].contiguous(),
+                zproj=zproj,
+                tile_D=min(64, cell.headdim),
+                num_warps=4,
+            )
+            memory, key, value = next_memory, next_key, next_value
+            outputs.append(out)
+    # Copy K/V and phase to prevent slices from retaining the input token batch.
+    updated = MambaState(memory, key.clone(), value.clone(), phase[:, -1].clone())
+    y = rearrange(torch.stack(outputs, dim=1), "b l h p -> b l (h p)")
+    return cell.out_proj(y.to(u.dtype)), updated

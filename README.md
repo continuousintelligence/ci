@@ -68,6 +68,34 @@ covariates, practical uses of the quantiles, and forecasting through missing dat
 
 [walkthrough]: https://github.com/continuousintelligence/ci/blob/main/examples/walkthrough.ipynb
 
+Streaming lets you update a forecast without reprocessing the full history.
+The model saves its state after each complete patch. If new data changed how
+the model interpreted earlier observations, it would have to rebuild that state
+from scratch. Therefore, streams keep normalisation and series grouping fixed, skip differencing
+and calendar features, and accept numeric past covariates only. Streaming also
+skips sign-flip TTA because it would require a second state for the negated series.
+
+This example feeds the final 32 observations as one new patch.
+
+```python
+stream = model.stream(history[:, :-32])
+stream.update(history[:, -32:])
+prediction = stream.forecast(horizon=24)
+```
+
+The stream fits normalisation during warm-up. Batch forecasts refit it on each
+call, so the results can differ. The stream buffers incomplete patches. `forecast()`
+requires `pending_steps == 0` and preserves the observed state. If an update fails,
+you can retry it with the same observations.
+
+Streams use timestamps to check regular spacing and label forecasts. Dated past
+covariates must match the target timestamps. Undated covariates align by position.
+
+CPU streams use float32 PyTorch even when batch forecasts use `mamba3_cpu`.
+The optional `cuda-streaming` extra enables the CuTe decode kernel on supported H100
+configurations. `stream.backend` reports the streaming backend.
+See the [runnable example](examples/streaming.py) and `model.stream` docstring.
+
 ## Frontier performance
 
 **The #1 foundation model on fev-bench at release.**

@@ -13,6 +13,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
@@ -20,6 +21,9 @@ from torch.nn.functional import pad
 
 from ._formats import ForecastInput, ForecastOutput, as_tensor, prepare_history
 from ._model import Model, forecast_layout
+
+if TYPE_CHECKING:
+    from ._stream import ForecastStream
 
 
 class Forecaster:
@@ -54,6 +58,73 @@ class Forecaster:
     def backend(self) -> str:
         """Selected backend: ``mamba3`` (CUDA), ``mamba3_cpu`` (CPU) or ``torch`` (portable)."""
         return getattr(self._model, "backend", "torch")
+
+    def stream(
+        self,
+        initial_history: ForecastInput,
+        *,
+        past_covariates: ForecastInput | None = None,
+        timestamps: Tensor | None = None,
+        freq: str | None = None,
+        calibrate: bool = True,
+        future_covariates: ForecastInput | None = None,
+        categorical_past: tuple[int, ...] = (),
+        categorical_future: tuple[int, ...] = (),
+        series_ids: Sequence[str] | None = None,
+        static_features: Mapping[str, Sequence[object]] | None = None,
+    ) -> ForecastStream:
+        """Create a bounded-state ``ForecastStream`` with frozen warm-up scaling.
+
+        The stream fits normalisation once to ``initial_history`` and reuses the
+        mean, standard deviation and binary flags for every update. Series marked
+        as binary keep their original values. For other series the checkpoint
+        can also apply ``asinh`` after scaling.
+
+        Inputs and outputs use the same containers as ``forecast``. All target
+        rows form one fixed joint group. Numeric shared ``past_covariates`` have
+        shape [covariates, time] and must accompany every update in the same order.
+        NaNs represent missing observations. Dated inputs or shared int64 epoch-ns
+        ``timestamps[observed_time]`` define a regular grid; pass ``freq`` when it
+        cannot be inferred. Update timestamps cover only new observed positions.
+        Omitted update dates are generated. Reindex gaps with NaNs yourself.
+        Dated past covariates require a dated stream and must match the target
+        timestamps, including generated update dates. Undated covariates align
+        by position.
+
+        Warm-up is left padded once to a patch boundary. Updates commit complete
+        patches and buffer less than one patch. Forecasts require no pending
+        observations and never advance observed state or feed predictions back.
+        The recurrent state stays the same size as history grows. Temporary
+        memory depends on how many observations you supply in each call.
+
+        ``calibrate=True`` retains raw-band calibration, sorted quantiles and the
+        loaded clipping/rounding settings, tracking eligibility over observations.
+        ``False`` returns raw quantile channels, which may cross. Streaming omits
+        sign-flip TTA, differencing, dynamic grouping and calendar features.
+        Categorical encoding and static metadata/IDs are rejected. Future-known
+        covariates are rejected because their reverse pass changes old embeddings.
+
+        Uses the primary model with float32 activations and bounded K/V/SSM state,
+        without switching to the long checkpoint or truncating old state. The
+        ``cuda-streaming`` extra enables CuTe decode for supported Hopper cells;
+        otherwise PyTorch is used. ``stream.backend`` reports the selected path.
+        Do not mutate the model or share a stream between concurrent threads.
+        """
+        from ._stream import ForecastStream
+
+        return ForecastStream(
+            self,
+            initial_history,
+            past_covariates=past_covariates,
+            timestamps=timestamps,
+            freq=freq,
+            calibrate=calibrate,
+            future_covariates=future_covariates,
+            categorical_past=categorical_past,
+            categorical_future=categorical_future,
+            series_ids=series_ids,
+            static_features=static_features,
+        )
 
     def forecast(
         self,
