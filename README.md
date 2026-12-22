@@ -475,14 +475,24 @@ GPU inference.
 Inference runs on `model.device`. Tensor forecasts return on the input tensor's device,
 including its CUDA device index. NumPy and pandas outputs are on the CPU.
 
-On Linux x86-64, ci-proto can run the Mamba-3 recurrence with a fused CPU kernel.
-It requires AVX-512 BF16, a C++17 compiler with OpenMP support and the released
-rank-four Mamba-3 layout with BF16 enabled. The first eligible model load compiles
-the bundled source in a temporary directory and reuses the loaded library within
-the process. The compiler defaults to `c++` and can be set with `CXX`.
+For batch forecasts with BF16 enabled, ci-proto can run the released rank-four
+Mamba-3 recurrence in a fused CPU kernel. The first eligible model load compiles
+the bundled C++17 source in a temporary directory. The process then reuses the
+loaded library. Set `CXX` to override the default compiler.
 
-The loader checks CPU features before compiling. If the required instructions
-are unavailable or the build fails, inference uses portable PyTorch. Set
+| Platform | Requirements for the fused CPU kernel |
+| --- | --- |
+| Windows x64 | Visual Studio C++ Build Tools with the LLVM (Clang) component and Windows SDK |
+| macOS on Apple silicon | Apple Clang (`c++`) from the Xcode Command Line Tools |
+| Linux x86-64 | AVX-512 BF16 and a `c++` compiler with OpenMP support |
+
+Windows and macOS use the local processor's vector instructions and reuse the
+operating system's worker threads across scans.
+On Windows, the loader looks for Visual Studio's Clang first, then checks
+absolute directories on `PATH` for `clang++.exe`. On macOS, it checks that
+developer tools are configured before invoking Apple's system compiler.
+If the compiler or required instructions are unavailable, or the build fails,
+inference uses portable PyTorch. Set
 `CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL=1` before loading to use the portable
 CPU path. The loader reads this setting once per `load_model()` call and applies
 it to both the primary and long-context checkpoints.
@@ -588,7 +598,9 @@ and vendored kernels stay at the package level.
 <summary><strong>Local setup and tests</strong></summary>
 
 Development requires Python 3.10–3.14 and [uv](https://docs.astral.sh/uv/) 0.11.30 or later.
-The repository's `.python-version` selects Python 3.13; CI runs on Python 3.10, 3.13 and 3.14.
+The repository's `.python-version` selects Python 3.13. CI runs on Linux with Python
+3.10, 3.13 and 3.14 and on Windows x64 and macOS arm64 with Python 3.13. Both
+desktop jobs require the native scan to run and check its accuracy against PyTorch.
 
 From the root of a source checkout, install the locked development dependencies:
 
