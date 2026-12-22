@@ -5,7 +5,7 @@ import sys
 import tarfile
 import zipfile
 from email.parser import BytesParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 CPU_SOURCE = "continuousintelligence/ci_proto/_cpu_scan.cc"
@@ -48,7 +48,7 @@ def test_distribution_contents() -> None:
             metadata = BytesParser().parsebytes(archive.read(metadata_path))
             assert metadata["License-Expression"] == LICENSE_EXPRESSION
             assert set(metadata.get_all("License-File")) == LICENSE_FILES
-            folder = str(Path(metadata_path).parent / "licenses")
+            folder = PurePosixPath(metadata_path).parent / "licenses"
             for name in metadata.get_all("License-File"):
                 assert archive.read(f"{folder}/{name}") == (ROOT / name).read_bytes()
             for name in ("bike_sharing.csv", "NOTICE"):

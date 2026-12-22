@@ -1,13 +1,16 @@
-"""Optional, inference-only Mamba-3 scan for Linux x86-64 CPUs with AVX-512 BF16."""
+"""Optional native Mamba-3 scan for CPU batch inference."""
 
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import platform
 import shutil
 import subprocess
 import tempfile
+import weakref
+from contextlib import ExitStack
 from functools import cache
 from pathlib import Path
 
@@ -17,10 +20,17 @@ from torch.nn import functional as F
 
 from ._mamba import Mamba3
 
+_log = logging.getLogger(__name__)
+
 
 def _supported_cpu() -> bool:
-    """Check all processors before loading any code compiled for AVX-512."""
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
+    """Only the Linux build unconditionally emits AVX-512 BF16 instructions."""
+    system, machine = platform.system(), platform.machine().lower()
+    if system == "Windows":
+        return machine in ("amd64", "x86_64")
+    if system == "Darwin":
+        return machine in ("arm64", "x86_64")
+    if system != "Linux" or machine != "x86_64":
         return False
     try:
         lines = Path("/proc/cpuinfo").read_text().splitlines()
@@ -31,42 +41,136 @@ def _supported_cpu() -> bool:
     return bool(flags) and all(required <= features for features in flags)
 
 
+def _build_settings() -> tuple[str, str, list[str]]:
+    system = platform.system()
+    if system == "Windows":
+        # Use the local CPU's instructions and the Windows SDK with LLVM's linker.
+        return "clang++", "scan.dll", ["-shared", "-march=native", "-fuse-ld=lld", "-fexceptions"]
+    if system == "Darwin":
+        flags = ["-dynamiclib"]
+        if platform.machine() == "x86_64":
+            flags.append("-march=native")
+        return "c++", "scan.dylib", flags
+    return (
+        "c++",
+        "scan.so",
+        [
+            "-fopenmp",
+            "-fPIC",
+            "-shared",
+            "-mavx512f",
+            "-mavx512bw",
+            "-mavx512vl",
+            "-mavx512bf16",
+        ],
+    )
+
+
+def _windows_compiler(default: str) -> str | None:
+    """Prefer Visual Studio's Clang unless the user specified a compiler."""
+    command = os.environ.get("CXX", default)
+    if not command:
+        return None
+    if os.path.dirname(command):
+        return shutil.which(command)
+    root = os.environ.get("ProgramFiles(x86)")
+    if "CXX" not in os.environ and root and Path(root).is_absolute():
+        vswhere = Path(root) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        try:
+            result = subprocess.run(
+                [
+                    str(vswhere),
+                    "-utf8",
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-find",
+                    r"VC\Tools\Llvm\x64\bin\clang++.exe",
+                ],
+                check=True,
+                capture_output=True,
+                encoding="utf-8-sig",
+                timeout=5,
+            )
+            path = Path(result.stdout.strip())
+            if path.is_absolute() and path.is_file():
+                return str(path)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+
+    # On Windows shutil.which can implicitly search the working directory first.
+    filename = command if command.lower().endswith(".exe") else f"{command}.exe"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = Path(entry.strip('"'))
+        if directory.is_absolute() and (directory / filename).is_file():
+            return str(directory / filename)
+    return None
+
+
+def _compiler(default: str) -> str | None:
+    """Resolve a compiler without triggering an installation prompt on macOS."""
+    system = platform.system()
+    if system == "Windows":
+        return _windows_compiler(default)
+    compiler = shutil.which(os.environ.get("CXX", default))
+    if system != "Darwin" or compiler is None:
+        return compiler
+
+    # Apple's /usr/bin shims can exist even without the Command Line Tools.
+    try:
+        if Path(compiler).resolve().parent != Path("/usr/bin").resolve():
+            return compiler
+        tools = subprocess.run(
+            ["/usr/bin/xcode-select", "--print-path"],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    return compiler if tools.stdout.strip() else None
+
+
 @cache
 def _library() -> ctypes.CDLL | None:
     """Compile the bundled source once per process, retaining only the loaded library."""
     if not _supported_cpu():
         return None
-    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    default, filename, flags = _build_settings()
+    compiler = _compiler(default)
     if compiler is None:
+        _log.debug("CPU compiler unavailable: %s", os.environ.get("CXX", default))
         return None
     try:
-        # Use a private build directory. Linux keeps the mapping alive after unlink.
-        with tempfile.TemporaryDirectory(prefix="ci-mamba3-") as directory:
-            output = Path(directory) / "scan.so"
+        with ExitStack() as cleanup:
+            directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="ci-mamba3-"))
+            output = Path(directory) / filename
             subprocess.run(
                 [
-                    compiler,
+                    str(Path(compiler).absolute()),
                     "-std=c++17",
                     "-O3",
-                    "-fopenmp",
-                    "-fPIC",
-                    "-shared",
-                    "-mavx512f",
-                    "-mavx512bw",
-                    "-mavx512vl",
-                    "-mavx512bf16",
+                    *flags,
                     "-ffp-contract=off",
-                    str(Path(__file__).with_name("_cpu_scan.cc")),
+                    str(Path(__file__).resolve().with_name("_cpu_scan.cc")),
                     "-o",
                     str(output),
                 ],
+                cwd=directory,
                 check=True,
                 capture_output=True,
                 timeout=30,
             )
             lib = ctypes.CDLL(str(output))
-        scan = lib.ci_mamba3_scan
-    except (OSError, subprocess.SubprocessError, AttributeError):
+            if os.name == "nt":
+                # Windows locks a loaded DLL. Unload it before deleting its directory.
+                from _ctypes import FreeLibrary
+
+                cleanup.callback(FreeLibrary, lib._handle)
+                weakref.finalize(lib, cleanup.pop_all().close)
+            scan = lib.ci_mamba3_scan
+    except (OSError, subprocess.SubprocessError, AttributeError) as error:
+        _log.debug("Could not load CPU scan: %s %s", error, getattr(error, "stderr", b""))
         return None
     scan.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 15
     scan.restype = ctypes.c_bool

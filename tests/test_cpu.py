@@ -1,5 +1,6 @@
 """Automatic CPU dispatch, portable fallbacks and numerical accuracy for the native scan."""
 
+import os
 import subprocess
 from unittest.mock import Mock
 
@@ -10,6 +11,113 @@ from continuousintelligence import load_model
 from continuousintelligence.ci_proto import _cpu
 from continuousintelligence.ci_proto._mamba import Mamba3, Mamba3Reference
 from continuousintelligence.ci_proto._model import Model
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "compiler", "filename", "flags"),
+    [
+        ("Windows", "AMD64", "clang++", "scan.dll", ["-shared", "-march=native"]),
+        ("Darwin", "arm64", "c++", "scan.dylib", ["-dynamiclib"]),
+        ("Darwin", "x86_64", "c++", "scan.dylib", ["-dynamiclib", "-march=native"]),
+    ],
+)
+def test_native_build_settings(system, machine, compiler, filename, flags, monkeypatch):
+    monkeypatch.setattr(_cpu.platform, "system", lambda: system)
+    monkeypatch.setattr(_cpu.platform, "machine", lambda: machine)
+    assert _cpu._supported_cpu()
+    default, output, options = _cpu._build_settings()
+    assert (default, output) == (compiler, filename)
+    assert set(flags) <= set(options)
+    assert "-fopenmp" not in options
+    assert not any(option.startswith("-mavx512") for option in options)
+
+
+@pytest.mark.parametrize("system", ["Linux", "Windows", "FreeBSD"])
+def test_unsupported_cpu_never_compiles(system, monkeypatch):
+    monkeypatch.setattr(_cpu.platform, "system", lambda: system)
+    monkeypatch.setattr(_cpu.platform, "machine", lambda: "arm64")
+    build = Mock(side_effect=AssertionError("unexpected native build"))
+    monkeypatch.setattr(_cpu.subprocess, "run", build)
+    assert _cpu._library.__wrapped__() is None
+    build.assert_not_called()
+
+
+def test_windows_finds_visual_studio_or_uses_explicit_compiler(monkeypatch, tmp_path):
+    monkeypatch.setattr(_cpu.platform, "system", lambda: "Windows")
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path))
+    monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    fallback = tmp_path / "clang++.exe"
+    fallback.touch()
+    fallback.chmod(0o755)
+    compiler = tmp_path / "Visual Studio" / "clang++.exe"
+    compiler.parent.mkdir()
+    compiler.touch()
+    locate = Mock(return_value=Mock(stdout=f"{compiler}\r\n"))
+    monkeypatch.setattr(_cpu.subprocess, "run", locate)
+    assert _cpu._compiler("clang++") == str(compiler)
+    monkeypatch.setenv("CXX", str(fallback))
+    assert _cpu._compiler("clang++") == str(fallback)
+    locate.assert_called_once()
+    monkeypatch.delenv("CXX")
+    locate.side_effect = FileNotFoundError
+    assert _cpu._compiler("clang++") == str(fallback)
+
+
+@pytest.mark.parametrize("override", [None, "custom-clang", "custom-clang.exe"])
+def test_windows_searches_only_absolute_path_entries(monkeypatch, tmp_path, override):
+    monkeypatch.setattr(_cpu.platform, "system", lambda: "Windows")
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("CXX", raising=False)
+    if override:
+        monkeypatch.setenv("CXX", override)
+    filename = "custom-clang.exe" if override else "clang++.exe"
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / filename).touch()
+    directory = tmp_path / "Program Files"
+    directory.mkdir()
+    compiler = directory / filename
+    compiler.touch()
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "Program Files", str(directory)]))
+    assert _cpu._compiler("clang++") == str(compiler)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "Program Files"]))
+    assert _cpu._compiler("clang++") is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(),
+        subprocess.CalledProcessError(1, "xcode-select"),
+        subprocess.TimeoutExpired("xcode-select", 5),
+        None,
+    ],
+)
+def test_macos_skips_compiler_shim_without_developer_tools(monkeypatch, failure):
+    monkeypatch.setattr(_cpu.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_cpu.platform, "machine", lambda: "arm64")
+    monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.setattr(_cpu.shutil, "which", lambda name: "/usr/bin/c++")
+    run = Mock(side_effect=failure, return_value=Mock(stdout=b"\n"))
+    monkeypatch.setattr(_cpu.subprocess, "run", run)
+    assert _cpu._library.__wrapped__() is None
+    run.assert_called_once()
+    assert run.call_args.args[0] == ["/usr/bin/xcode-select", "--print-path"]
+
+
+def test_macos_uses_configured_tools_and_respects_custom_compilers(monkeypatch):
+    monkeypatch.setattr(_cpu.platform, "system", lambda: "Darwin")
+    monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.setattr(
+        _cpu.shutil, "which", lambda name: "/usr/bin/c++" if name == "c++" else name
+    )
+    run = Mock(return_value=Mock(stdout=b"/Library/Developer/CommandLineTools\n"))
+    monkeypatch.setattr(_cpu.subprocess, "run", run)
+    assert _cpu._compiler("c++") == "/usr/bin/c++"
+    run.assert_called_once()
+    monkeypatch.setenv("CXX", "/opt/llvm/bin/clang++")
+    assert _cpu._compiler("c++") == "/opt/llvm/bin/clang++"
+    run.assert_called_once()
 
 
 @pytest.fixture
@@ -36,7 +144,7 @@ def test_ineligible_models_never_compile(release_files, monkeypatch):
 @pytest.mark.parametrize("reason", ["cpu", "compiler", "build", "timeout"])
 def test_unavailable_native_library_falls_back(reason, monkeypatch):
     monkeypatch.setattr(_cpu, "_supported_cpu", lambda: reason != "cpu")
-    monkeypatch.setattr(_cpu.shutil, "which", lambda name: None if reason == "compiler" else name)
+    monkeypatch.setattr(_cpu, "_compiler", lambda name: None if reason == "compiler" else name)
     error = (
         subprocess.TimeoutExpired("c++", 30)
         if reason == "timeout"
@@ -52,7 +160,7 @@ def test_unavailable_native_library_falls_back(reason, monkeypatch):
 def test_missing_scan_symbol_falls_back(monkeypatch):
     """A successful build can still hide the entry point with -fvisibility=hidden."""
     monkeypatch.setattr(_cpu, "_supported_cpu", lambda: True)
-    monkeypatch.setattr(_cpu.shutil, "which", lambda name: name)
+    monkeypatch.setattr(_cpu, "_compiler", lambda name: name)
     monkeypatch.setattr(_cpu.subprocess, "run", Mock())
     load = Mock(return_value=object())
     monkeypatch.setattr(_cpu.ctypes, "CDLL", load)
@@ -95,11 +203,14 @@ def _assert_bf16_close(actual, expected):
 
 
 @pytest.fixture
-def native_scan(monkeypatch):
+def native_scan(monkeypatch, caplog):
     """Fail accuracy tests if the native scan silently falls back to PyTorch."""
     monkeypatch.delenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", raising=False)
+    caplog.set_level("DEBUG", logger=_cpu.__name__)
     lib = _cpu._library()
     if lib is None:
+        if os.environ.get("CI_REQUIRE_CPU_SCAN") == "1":
+            pytest.fail("This runner must build and load the native CPU scan")
         pytest.skip("Native CPU scan unavailable")
     scan = lib.ci_mamba3_scan
 
@@ -138,6 +249,19 @@ def test_fused_cpu_matches_reference_and_reuses_library(cell, native_scan):
             _assert_bf16_close(cell(x), expected)
     assert _cpu._library() is lib
     assert native_scan.call_count == len(cases)
+
+
+def test_scan_is_identical_across_worker_counts(cell, native_scan, monkeypatch):
+    """Exercise the pooled path even on single-core runners, including uneven work."""
+    _cpu.configure_backend(cell)
+    x = torch.randn(1, 5, 640)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+        expected = cell(x)
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 3)
+        for _ in range(2):
+            assert torch.equal(cell(x), expected)
+    assert [call.args[3] for call in native_scan.call_args_list] == [1, 3, 3]
 
 
 @pytest.fixture
