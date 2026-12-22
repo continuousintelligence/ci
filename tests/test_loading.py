@@ -262,14 +262,24 @@ def test_boolean_options_accept_both_values(release_files, key: str, enabled: bo
     assert _load_tta(path)[key] is enabled
 
 
-@pytest.mark.parametrize("bfloat16", [False, True])
-def test_release_precision_follows_tta(release_files, bfloat16: bool) -> None:
-    """The release file controls autocast while forecasts remain CPU float32 tensors."""
+@pytest.mark.parametrize(
+    ("bfloat16", "overrides", "expected"),
+    [
+        (False, None, torch.float32),
+        (True, None, torch.float32),
+        (True, {"bfloat16": False}, torch.float32),
+        (True, {"bfloat16": True}, torch.bfloat16),
+        (False, {"bfloat16": True}, torch.bfloat16),
+    ],
+)
+def test_cpu_fallback_precision(release_files, bfloat16, overrides, expected):
+    """Portable CPU inference defaults to float32 and respects explicit overrides."""
     checkpoint, tta = release_files
     data = json.loads(tta.read_text())
     data.update(differencing_max_horizon=48, bfloat16=bfloat16)
     tta.write_text(json.dumps(data))
-    model = load_model(checkpoint, tta, device="cpu")
+    model = load_model(checkpoint, tta, device="cpu", tta_overrides=overrides)
+    assert model.backend == "torch"
     dtypes = []
     handle = model._model.input_patch_embedding.hidden_layer.register_forward_hook(
         lambda _module, _inputs, output: dtypes.append(output.dtype)
@@ -278,7 +288,7 @@ def test_release_precision_follows_tta(release_files, bfloat16: bool) -> None:
         result = model.forecast(torch.tensor([[-0.5, 0.25, -0.25, 0.75]]), 3)
     finally:
         handle.remove()
-    assert dtypes == [torch.bfloat16 if bfloat16 else torch.float32]
+    assert dtypes == [expected]
     assert result.dtype == torch.float32 and result.device.type == "cpu"
     assert result.isfinite().all() and (result.diff(dim=1) >= 0).all()
     assert not torch.is_autocast_enabled("cpu")

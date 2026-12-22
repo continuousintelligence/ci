@@ -116,4 +116,11 @@ def from_checkpoint(
         from ._cuda import configure_backend
 
     configure_backend(model)
+    # Check for the fused kernel first. Portable PyTorch can be slower in BF16.
+    if (
+        device.type == "cpu"
+        and model.backend == "torch"
+        and "bfloat16" not in (tta_overrides or {})
+    ):
+        tta["bfloat16"] = False
     return Forecaster(model, tta)

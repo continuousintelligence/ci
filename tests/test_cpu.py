@@ -1,5 +1,6 @@
 """Automatic CPU dispatch, portable fallbacks and numerical accuracy for the native scan."""
 
+import json
 import os
 import subprocess
 from unittest.mock import Mock
@@ -266,8 +267,9 @@ def test_scan_is_identical_across_worker_counts(cell, native_scan, monkeypatch):
 
 @pytest.fixture
 def cpu_checkpoint(release_files):
-    """One full-size Mamba block eligible for the native CPU scan."""
+    """One full-size Mamba block with BF16 enabled like the released checkpoint."""
     path, tta = release_files
+    tta.write_text(json.dumps(json.loads(tta.read_text()) | {"bfloat16": True}))
     payload = torch.load(path, weights_only=True)
     config = payload["hyper_parameters"]["model"]
     config["embedding_dim"] = 640
@@ -277,6 +279,22 @@ def cpu_checkpoint(release_files):
     payload["state_dict"] = Model(config).state_dict()
     torch.save(payload, path)
     return path, tta
+
+
+def test_float32_cpu_fallback_loads_weights_once(cpu_checkpoint, monkeypatch):
+    monkeypatch.delenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL", raising=False)
+    library = Mock(return_value=None)
+    monkeypatch.setattr(_cpu, "_library", library)
+    read = Mock(wraps=torch.load)
+    monkeypatch.setattr(torch, "load", read)
+    overrides = {"tta_sign_flip": False}
+    model = load_model(*cpu_checkpoint, device="cpu", tta_overrides=overrides)
+    library.assert_called_once()
+    read.assert_called_once()
+    assert model.backend == "torch"
+    assert model._tta["bfloat16"] is False
+    assert model._tta["tta_sign_flip"] is False
+    assert overrides == {"tta_sign_flip": False}
 
 
 @pytest.mark.parametrize("disabled", [True, False])
@@ -292,14 +310,16 @@ def test_lazy_long_model_keeps_cpu_kernel_setting(cpu_checkpoint, monkeypatch, d
         monkeypatch.setenv(flag, "1")
     else:
         monkeypatch.delenv(flag, raising=False)
-    model = load_model(bundle, device="cpu", tta_overrides={"bfloat16": True})
+    model = load_model(bundle, device="cpu")
     assert model.backend == ("torch" if disabled else "mamba3_cpu")
+    assert model._tta["bfloat16"] is (not disabled)
 
     if disabled:
         monkeypatch.delenv(flag)
     else:
         monkeypatch.setenv(flag, "1")
     assert model._long_model().backend == model.backend
+    assert model._long_model()._tta["bfloat16"] == model._tta["bfloat16"]
     if disabled:
         library.assert_not_called()
 
@@ -314,8 +334,8 @@ def test_loader_selects_cpu_scan_and_preserves_forecast_accuracy(
     portable = load_model(path, tta, device="cpu", tta_overrides={"bfloat16": True})
     assert portable.backend == "torch"
     monkeypatch.delenv("CONTINUOUSINTELLIGENCE_DISABLE_CPU_KERNEL")
-    assert load_model(path, tta, device="cpu").backend == "torch"
-    fused = load_model(path, tta, device="cpu", tta_overrides={"bfloat16": True})
+    assert load_model(path, tta, device="cpu", tta_overrides={"bfloat16": False}).backend == "torch"
+    fused = load_model(path, tta, device="cpu")
     assert fused._tta == portable._tta and fused._tta["tta_sign_flip"]
     assert fused.backend == "mamba3_cpu"
     history = torch.randn(1, 13)

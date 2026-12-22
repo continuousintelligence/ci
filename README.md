@@ -114,7 +114,7 @@ come from the frozen forecasting model. The [features notebook][features] shows 
 <p>
   <a href="https://raw.githubusercontent.com/continuousintelligence/ci/main/assets/readme/cafe_leaderboard.png">
     <img src="https://raw.githubusercontent.com/continuousintelligence/ci/main/assets/readme/cafe_leaderboard.png"
-      alt="CAFE leaderboard with one model per developer: ci-proto first with a CAFE score of 75.04, ahead of Saturn-20M at 74.33 and Chronos-2 at 73.28."
+      alt="CAFE leaderboard showing one model per developer. ci-proto ranks first with 74.56, ahead of Saturn-20M at 74.33 and Chronos-2 at 73.28."
       width="480">
   </a>
 </p>
@@ -424,8 +424,8 @@ model = ci.load_model(
 ```
 
 Overrides work with all loading routes and also apply to the lazily loaded long-context
-checkpoint. Unspecified settings are preserved; unknown keys and invalid values are
-rejected. Neither `tta.json` nor the supplied dictionary is modified.
+checkpoint. The loader rejects unknown keys and invalid values. It leaves
+`tta.json` and the supplied dictionary unchanged.
 
 A bundle contains:
 
@@ -497,9 +497,15 @@ inference uses portable PyTorch. Set
 CPU path. The loader reads this setting once per `load_model()` call and applies
 it to both the primary and long-context checkpoints.
 
-The fused scan accumulates BF16 products in a fixed order. Rounding
-can differ from PyTorch, so switching backends can change individual forecasts.
-The checkpoint and test-time augmentation settings stay the same.
+PyTorch can be slower in BF16 on CPU, so each checkpoint defaults to float32
+when the fused CPU kernel is unavailable at load time. If a scan falls back to
+PyTorch during inference, for example because the fused kernel cannot allocate
+its workspace, BF16 stays enabled for that scan.
+
+To use BF16 even when the loader selects portable PyTorch, pass
+`tta_overrides={"bfloat16": True}` to `ci.load_model()`. Setting it to `False`
+forces float32 and skips the fused CPU kernel. Changing precision or backend
+can change individual forecasts due to rounding.
 
 `model.backend` reports `"mamba3"` for fused CUDA, `"mamba3_cpu"` for fused CPU,
 or `"torch"` for portable PyTorch.
@@ -562,7 +568,7 @@ calibration run automatically without changing model weights.
 | `clip_nonnegative` | Keeps forecasts nonnegative when the observed history is nonnegative. |
 | `integer_round` | Rounds forecasts when the observed history contains only integers. |
 | `calendar_covariates` | Adds calendar features from dates and frequency. |
-| `bfloat16` | Enables reduced-precision inference; `false` uses float32. |
+| `bfloat16` | Enables BF16 inference. When the loader selects portable PyTorch on CPU, float32 is the default unless you request BF16 in `tta_overrides`. |
 | `static_groups` | Maximum number of static grouping columns used to build summaries of other series. |
 | `joint_neighbours` | Joint group size, including the target, for neighbour inference. |
 | `chunk_joint` | Maximum series per joint chunk when covariates are absent or shared across series, and no static features are supplied. |

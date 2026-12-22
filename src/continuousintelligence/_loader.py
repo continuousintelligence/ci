@@ -114,9 +114,13 @@ def load_model(
     when history exceeds the primary checkpoint's context length.
 
     ``tta_overrides`` replaces selected settings from the loaded ``tta.json``
-    in memory, preserving unspecified settings. Unknown keys and invalid values
-    raise ``ValueError``. The same overrides apply to the lazily loaded long
-    checkpoint. Neither the file nor the supplied dictionary is modified.
+    in memory. Unknown keys and invalid values raise ``ValueError``. The same
+    overrides apply to the lazily loaded long checkpoint. Neither the file
+    nor the supplied dictionary is modified.
+
+    On CPU, each checkpoint uses the fused BF16 kernel when enabled and
+    available. Otherwise PyTorch defaults to float32. An explicit ``bfloat16``
+    setting in ``tta_overrides`` takes precedence.
     """
     from .ci_proto._checkpoint import from_checkpoint
 
