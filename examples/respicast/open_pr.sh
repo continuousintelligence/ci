@@ -4,12 +4,12 @@
 #   bash examples/respicast/open_pr.sh ROUND FOLDER
 #
 # ROUND is the round's date and FOLDER is submit.py's --output folder. The file goes to a new
-# branch of FORK, made from its main once that is brought up to the hub's, and the pull request
+# branch of FORK created directly from the hub's main branch, and the pull request
 # goes from there to HUB, whose checks merge a valid submission by themselves. Nothing happens if
 # the round is already on the hub's main or has an open pull request with no failed checks. An
 # open pull request with failed checks stops the script and reports that intervention is needed.
 # With DRY_RUN=1 it runs those checks and says what it would do. GH_TOKEN must be able to write to
-# FORK and open pull requests on HUB.
+# FORK and open pull requests on HUB. FORK_TOKEN, if set, is used only to create the branch.
 set -euo pipefail
 
 round=$1
@@ -67,15 +67,23 @@ if [[ -n ${DRY_RUN:-} ]]; then
     exit 0
 fi
 
-# Bring the fork's main up to the hub's, then branch from it. GitHub refuses the update when the
-# hub has changed its own workflows and the token lacks the workflow scope; the fork's main is
-# then older but still part of the hub's history, so the pull request holds only the new file.
-if ! gh api -X POST "repos/$fork/merge-upstream" -f branch=main --silent; then
-    echo "::warning::Could not update $fork's main from $hub; branching from it as it is."
+# RespiCast reads the calendar from the PR branch. Start at the hub's main even when the
+# fork's main is behind. The weekly workflow supplies the checkout used by submit.py.
+sha=$(gh api "repos/$hub/git/ref/heads/main" --jq .object.sha)
+if [[ -n ${HUB_CHECKOUT:-} ]]; then
+    if [[ $(git -C "$HUB_CHECKOUT" rev-parse HEAD) != "$sha" ]]; then
+        echo "::error::$hub main changed since forecasting. Retry with fresh data." >&2
+        exit 1
+    fi
+    if ! awk -F, -v round="$round" '$1 == round && $4 == "True" { found=1 } END { exit !found }' \
+        "$HUB_CHECKOUT/supporting-files/forecasting_weeks.csv"; then
+        echo "::error::The hub calendar does not list $round as the latest round." >&2
+        exit 1
+    fi
 fi
-sha=$(gh api "repos/$fork/git/ref/heads/main" --jq .object.sha)
 gh api -X DELETE "repos/$fork/git/refs/heads/$branch" --silent 2>/dev/null || true
-gh api "repos/$fork/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent
+GH_TOKEN=${FORK_TOKEN:-${GH_TOKEN:-}} gh api "repos/$fork/git/refs" \
+    -f ref="refs/heads/$branch" -f sha="$sha" --silent
 
 # The file goes in through the contents API, as one commit on the new branch.
 payload=$(mktemp)
